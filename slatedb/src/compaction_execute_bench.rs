@@ -356,6 +356,7 @@ impl CompactionExecuteBench {
             merge_operator: None,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
+            output_observer_supplier: None,
         });
 
         let manifest = StoredManifest::load(manifest_store, self.system_clock.clone()).await?;

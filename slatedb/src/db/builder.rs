@@ -121,6 +121,7 @@ use crate::block_cache_policy::BlockCachePolicy;
 use crate::clone::{SegmentFilterFn, SegmentProjectionFn};
 #[cfg(feature = "compaction_filters")]
 use crate::compaction_filter::CompactionFilterSupplier;
+use crate::compaction_output_observer::CompactionOutputObserverSupplier;
 use crate::compaction_worker::{
     CompactionWorker, CompactionWorkerHandler, WorkerMessage, COMPACTION_WORKER_TASK_NAME,
 };
@@ -1257,6 +1258,7 @@ pub struct CompactorBuilder<P: Into<Path>> {
     sst_block_alignment: bool,
     #[cfg(feature = "compaction_filters")]
     compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
+    output_observer_supplier: Option<Arc<dyn CompactionOutputObserverSupplier>>,
 }
 
 #[allow(unused)]
@@ -1281,6 +1283,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             sst_block_alignment: false,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
+            output_observer_supplier: None,
         }
     }
 
@@ -1304,6 +1307,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             sst_block_alignment: self.sst_block_alignment,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: self.compaction_filter_supplier,
+            output_observer_supplier: self.output_observer_supplier,
         }
     }
 
@@ -1414,6 +1418,16 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         self
     }
 
+    /// Sets the supplier of compaction output observers. An observer sees each row that
+    /// compaction writes to an output SST. See [`CompactionOutputObserverSupplier`].
+    pub fn with_output_observer_supplier(
+        mut self,
+        supplier: Arc<dyn CompactionOutputObserverSupplier>,
+    ) -> Self {
+        self.output_observer_supplier = Some(supplier);
+        self
+    }
+
     /// Sets the SST block size the worker uses when it rewrites SSTs.
     ///
     /// Must match the writer's `DbBuilder::with_sst_block_size` configuration
@@ -1487,6 +1501,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.merge_operator,
             #[cfg(feature = "compaction_filters")]
             self.compaction_filter_supplier,
+            self.output_observer_supplier,
         )
     }
 
@@ -1540,6 +1555,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
                 self.merge_operator,
                 #[cfg(feature = "compaction_filters")]
                 self.compaction_filter_supplier,
+                self.output_observer_supplier,
             )
         });
         Ok(CompactorHandlers {
@@ -1571,6 +1587,7 @@ pub struct CompactionWorkerBuilder<P: Into<Path>> {
     sst_block_alignment: bool,
     #[cfg(feature = "compaction_filters")]
     compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
+    output_observer_supplier: Option<Arc<dyn CompactionOutputObserverSupplier>>,
 }
 
 impl<P: Into<Path>> CompactionWorkerBuilder<P> {
@@ -1591,6 +1608,7 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
             sst_block_alignment: false,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
+            output_observer_supplier: None,
         }
     }
 
@@ -1677,6 +1695,16 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
         self
     }
 
+    /// Sets the supplier of compaction output observers. An observer sees each row that
+    /// compaction writes to an output SST. See [`CompactionOutputObserverSupplier`].
+    pub fn with_output_observer_supplier(
+        mut self,
+        supplier: Arc<dyn CompactionOutputObserverSupplier>,
+    ) -> Self {
+        self.output_observer_supplier = Some(supplier);
+        self
+    }
+
     pub async fn build(self) -> Result<CompactionWorker, crate::Error> {
         validate_block_alignment(self.sst_block_alignment, self.options.compression_codec)?;
         let path: Path = self.path.into();
@@ -1752,6 +1780,7 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
             self.merge_operator,
             #[cfg(feature = "compaction_filters")]
             self.compaction_filter_supplier,
+            self.output_observer_supplier,
         );
         task_executor
             .add_handler(

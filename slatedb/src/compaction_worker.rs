@@ -62,6 +62,7 @@ use log::{debug, error, info, warn};
 use tokio::runtime::Handle;
 use ulid::Ulid;
 
+use crate::compaction_output_observer::CompactionOutputObserverSupplier;
 use crate::compactions_store::{CompactionsStore, StoredCompactions};
 use crate::compactor::stats::{CompactionStats, WorkerStats};
 use crate::compactor_executor::{
@@ -239,6 +240,7 @@ impl CompactionWorkerHandler {
         #[cfg(feature = "compaction_filters")] compaction_filter_supplier: Option<
             Arc<dyn CompactionFilterSupplier>,
         >,
+        output_observer_supplier: Option<Arc<dyn CompactionOutputObserverSupplier>>,
     ) -> (
         CompactionWorkerHandler,
         async_channel::Receiver<WorkerMessage>,
@@ -266,6 +268,7 @@ impl CompactionWorkerHandler {
                 merge_operator: merge_operator.clone(),
                 #[cfg(feature = "compaction_filters")]
                 compaction_filter_supplier: compaction_filter_supplier.clone(),
+                output_observer_supplier,
             },
         ));
 
@@ -1389,6 +1392,7 @@ mod tests {
                 merge_operator: None,
                 #[cfg(feature = "compaction_filters")]
                 compaction_filter_supplier: None,
+                output_observer_supplier: None,
             }),
         );
         let handler = CompactionWorkerHandler::new(

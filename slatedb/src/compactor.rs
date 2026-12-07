@@ -72,6 +72,7 @@ use ulid::Ulid;
 use crate::block_cache_policy::BlockCachePolicy;
 #[cfg(feature = "compaction_filters")]
 use crate::compaction_filter::CompactionFilterSupplier;
+use crate::compaction_output_observer::CompactionOutputObserverSupplier;
 use crate::compaction_worker::CompactionWorkerHandler;
 use crate::compactions_store::{CompactionsStore, StoredCompactions};
 use crate::compactor::stats::CompactionStats;
@@ -334,6 +335,7 @@ pub struct Compactor {
     merge_operator: Option<MergeOperatorType>,
     #[cfg(feature = "compaction_filters")]
     compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
+    output_observer_supplier: Option<Arc<dyn CompactionOutputObserverSupplier>>,
 }
 
 impl Compactor {
@@ -357,6 +359,7 @@ impl Compactor {
         #[cfg(feature = "compaction_filters")] compaction_filter_supplier: Option<
             Arc<dyn CompactionFilterSupplier>,
         >,
+        output_observer_supplier: Option<Arc<dyn CompactionOutputObserverSupplier>>,
     ) -> Self {
         let stats = Arc::new(CompactionStats::new(recorder));
         let task_executor = Arc::new(MessageHandlerExecutor::new(
@@ -382,6 +385,7 @@ impl Compactor {
             merge_operator,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier,
+            output_observer_supplier,
         }
     }
 
@@ -468,6 +472,7 @@ impl Compactor {
                 self.merge_operator.clone(),
                 #[cfg(feature = "compaction_filters")]
                 self.compaction_filter_supplier.clone(),
+                self.output_observer_supplier.clone(),
             );
             self.task_executor
                 .add_handler(
@@ -5433,6 +5438,7 @@ mod tests {
                     merge_operator: None,
                     #[cfg(feature = "compaction_filters")]
                     compaction_filter_supplier: None,
+                    output_observer_supplier: None,
                 },
             ));
             let handler = CompactorEventHandler::new(
@@ -5504,6 +5510,7 @@ mod tests {
                     merge_operator: None,
                     #[cfg(feature = "compaction_filters")]
                     compaction_filter_supplier: None,
+                    output_observer_supplier: None,
                 },
             ));
             let handler = CompactorEventHandler::new(

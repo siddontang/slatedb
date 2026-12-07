@@ -41,6 +41,10 @@ pub use compaction_filter::{
     CompactionFilter, CompactionFilterDecision, CompactionFilterError, CompactionFilterSupplier,
     CompactionJobContext,
 };
+pub use compaction_output_observer::{
+    CompactionOutputContext, CompactionOutputObserver, CompactionOutputObserverError,
+    CompactionOutputObserverSupplier,
+};
 pub use compaction_worker::CompactionWorker;
 pub use compactor::CompactorBuilder;
 pub use compactor_state::VersionedCompactions;
@@ -116,6 +120,7 @@ mod clone;
 mod compaction_filter;
 #[cfg(feature = "compaction_filters")]
 mod compaction_filter_iterator;
+mod compaction_output_observer;
 mod compactions_store;
 mod compactor_executor;
 mod compactor_state;
