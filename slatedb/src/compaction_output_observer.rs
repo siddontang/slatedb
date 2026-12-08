@@ -8,8 +8,11 @@
 //! completes, it calls [`CompactionOutputObserver::finish`]. If the compactor abandons the
 //! SST, it drops the observer without a call to `finish`.
 //!
-//! Observers are best effort. An observer error does not fail the compaction. The compactor
-//! logs the error, drops the observer, and continues. Thus a reader must not expect a side
+//! The compactor creates the observer when it writes the first row of the SST. Thus an SST
+//! without rows gets no observer.
+//!
+//! Observers are best effort. An observer error or panic does not fail the compaction. The
+//! compactor logs it, drops the observer, and continues. Thus a reader must not expect a side
 //! copy for each SST. It must make the missing copies from the SST itself.
 //!
 //! The compactor calls `finish` before it commits the manifest. If the compaction fails
@@ -18,7 +21,11 @@
 //!
 //! Memtable flushes do not call observers. Only compaction does. Thus observers run on the
 //! compaction worker, which can run in a different process from the writer.
+//!
+//! A DB clone with a key range projection inherits whole SSTs. The side copy of such an SST
+//! holds all its rows. A reader of the clone must apply the visible range of the clone.
 
+use crate::db_state::SsTableHandle;
 use crate::types::RowEntry;
 use async_trait::async_trait;
 use thiserror::Error;
@@ -47,11 +54,19 @@ pub trait CompactionOutputObserver: Send {
     /// the SST. Return `Err` to stop observing this SST.
     ///
     /// This call is synchronous, because it runs in the compaction merge loop. Keep it fast.
-    /// Do I/O in `finish`.
+    /// Do I/O in `finish`. Blocking I/O here stalls the Tokio worker thread. This is
+    /// important for a compactor that shares its runtime with other DBs or tasks.
     fn observe(&mut self, entry: &RowEntry) -> Result<(), CompactionOutputObserverError>;
 
-    /// Called after the SST upload completes. Use it to write the side copy.
-    async fn finish(self: Box<Self>) -> Result<(), CompactionOutputObserverError>;
+    /// Called after the SST upload completes. Use it to write the side copy. `sst` is the
+    /// handle of the uploaded SST. It holds the first and last key and the SST size.
+    ///
+    /// The compactor waits for this call before it starts the next SST upload. A slow
+    /// `finish` slows the compaction.
+    async fn finish(
+        self: Box<Self>,
+        sst: &SsTableHandle,
+    ) -> Result<(), CompactionOutputObserverError>;
 }
 
 /// Factory that creates a [`CompactionOutputObserver`] for each compaction output SST.

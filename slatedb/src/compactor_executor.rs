@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::mem;
 use std::ops::{Bound, RangeBounds};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{self, AtomicBool};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::future::{join, join_all};
+use futures::FutureExt;
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::task::AbortOnDropHandle;
@@ -44,7 +46,7 @@ use slatedb_common::DbRand;
 use crate::compactor::stats::{CompactionStats, WorkerStats};
 use crate::utils::{
     build_concurrent, compute_max_parallel, estimate_bytes_before_key, last_written_key_and_seq,
-    spawn_bg_task, IdGenerator,
+    panic_string, spawn_bg_task, IdGenerator,
 };
 use log::{debug, error, warn};
 use tracing::instrument;
@@ -249,15 +251,50 @@ impl<T: TrackedRowEntryIterator> TrackedRowEntryIterator for ResumingIterator<T>
     }
 }
 
-/// Calls `finish` on the observer of an uploaded output SST. An error only logs a warning,
-/// because observers are best effort.
-async fn finish_observer(sst_id: SsTableId, observer: Option<Box<dyn CompactionOutputObserver>>) {
-    if let Some(observer) = observer {
-        if let Err(e) = observer.finish().await {
+/// Calls `finish` on the observer of an uploaded output SST. An error or a panic only logs a
+/// warning, because observers are best effort.
+async fn finish_observer(sst: &SsTableHandle, observer: Option<Box<dyn CompactionOutputObserver>>) {
+    let Some(observer) = observer else {
+        return;
+    };
+    match AssertUnwindSafe(observer.finish(sst)).catch_unwind().await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!(
+            "compaction output observer failed to finish [sst_id={:?}, error={}]",
+            sst.id, e
+        ),
+        Err(panic) => warn!(
+            "compaction output observer panicked in finish [sst_id={:?}, panic={}]",
+            sst.id,
+            panic_string(&panic)
+        ),
+    }
+}
+
+/// Passes one row to the observer of an output SST. Returns the observer, or `None` if it
+/// failed or panicked. A failed observer only logs a warning, because observers are best
+/// effort.
+fn observe_row(
+    sst_id: SsTableId,
+    mut observer: Box<dyn CompactionOutputObserver>,
+    entry: &crate::types::RowEntry,
+) -> Option<Box<dyn CompactionOutputObserver>> {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| observer.observe(entry))) {
+        Ok(Ok(())) => Some(observer),
+        Ok(Err(e)) => {
             warn!(
-                "compaction output observer failed to finish [sst_id={:?}, error={}]",
+                "compaction output observer failed [sst_id={:?}, error={}]",
                 sst_id, e
             );
+            None
+        }
+        Err(panic) => {
+            warn!(
+                "compaction output observer panicked in observe [sst_id={:?}, panic={}]",
+                sst_id,
+                panic_string(&panic)
+            );
+            None
         }
     }
 }
@@ -524,38 +561,48 @@ impl TokioCompactionExecutorInner {
         }
     }
 
-    /// Creates the writer for the next output SST, and its output observer if one is
-    /// configured. An observer error only skips the observer.
-    async fn new_output_sst(
+    /// Creates the writer for the next output SST.
+    fn new_output_sst(&self, args: &SubcompactionArgs) -> EncodedSsTableWriter {
+        let sst_id = self.rand.rng().gen_ulid(self.clock.as_ref());
+        self.table_store
+            .table_writer(SsTableId::from(sst_id), Some(args.segment.clone()))
+    }
+
+    /// Creates the output observer for an SST, if a supplier is configured. The merge loop
+    /// calls this on the first row of the SST, so an SST without rows gets no observer. An
+    /// error or a panic only skips the observer.
+    async fn create_output_observer(
         &self,
         args: &SubcompactionArgs,
-    ) -> (
-        EncodedSsTableWriter,
-        Option<Box<dyn CompactionOutputObserver>>,
-    ) {
-        let sst_id = self.rand.rng().gen_ulid(self.clock.as_ref());
-        let writer = self
-            .table_store
-            .table_writer(SsTableId::from(sst_id), Some(args.segment.clone()));
-        let Some(supplier) = &self.output_observer_supplier else {
-            return (writer, None);
-        };
+        sst_id: SsTableId,
+    ) -> Option<Box<dyn CompactionOutputObserver>> {
+        let supplier = self.output_observer_supplier.as_ref()?;
         let context = CompactionOutputContext {
-            sst_id,
+            sst_id: sst_id.value(),
             destination: args.destination,
             is_dest_last_run: args.is_dest_last_run,
         };
-        let observer = match supplier.create_observer(&context).await {
-            Ok(observer) => observer,
-            Err(e) => {
+        match AssertUnwindSafe(supplier.create_observer(&context))
+            .catch_unwind()
+            .await
+        {
+            Ok(Ok(observer)) => observer,
+            Ok(Err(e)) => {
                 warn!(
-                    "failed to create compaction output observer [sst_id={}, error={}]",
+                    "failed to create compaction output observer [sst_id={:?}, error={}]",
                     sst_id, e
                 );
                 None
             }
-        };
-        (writer, observer)
+            Err(panic) => {
+                warn!(
+                    "compaction output observer supplier panicked [sst_id={:?}, panic={}]",
+                    sst_id,
+                    panic_string(&panic)
+                );
+                None
+            }
+        }
     }
 
     /// Awaits an in-flight SST close, records its stats, and appends the
@@ -870,7 +917,10 @@ impl TokioCompactionExecutorInner {
     ) -> Result<Vec<SsTableHandle>, SlateDBError> {
         let mut all_iter = self.load_iterators(&args).await?;
         let mut output_ssts = args.output_ssts.clone();
-        let (mut current_writer, mut current_observer) = self.new_output_sst(&args).await;
+        let mut current_writer = self.new_output_sst(&args);
+        // The observer of `current_writer`. The loop creates it on the first row of the SST.
+        let mut current_observer: Option<Box<dyn CompactionOutputObserver>> = None;
+        let mut observer_created = false;
         let mut bytes_written = 0usize;
         // Estimate bytes processed within this range before the resume point,
         // if any. For an unbounded range this is the estimate of everything
@@ -914,15 +964,14 @@ impl TokioCompactionExecutorInner {
                 progress(total_bytes, &output_ssts);
             }
 
-            if let Some(observer) = current_observer.as_mut() {
-                if let Err(e) = observer.observe(&kv) {
-                    warn!(
-                        "compaction output observer failed [sst_id={:?}, error={}]",
-                        current_writer.id(),
-                        e
-                    );
-                    current_observer = None;
-                }
+            if !observer_created {
+                current_observer = self
+                    .create_output_observer(&args, current_writer.id())
+                    .await;
+                observer_created = true;
+            }
+            if let Some(observer) = current_observer.take() {
+                current_observer = observe_row(current_writer.id(), observer, &kv);
             }
             if let Some(block_size) = current_writer.add(kv).await? {
                 bytes_written += block_size;
@@ -934,17 +983,16 @@ impl TokioCompactionExecutorInner {
                 if let Some(pending) = pending_close.take() {
                     self.collect_close(pending, &mut output_ssts).await?;
                 }
-                let (next_writer, next_observer) = self.new_output_sst(&args).await;
-                let finished_writer = mem::replace(&mut current_writer, next_writer);
-                let finished_observer = mem::replace(&mut current_observer, next_observer);
+                let finished_writer = mem::replace(&mut current_writer, self.new_output_sst(&args));
+                let finished_observer = current_observer.take();
+                observer_created = false;
                 pending_close = Some(AbortOnDropHandle::new(spawn_bg_task(
                     format!("compactor_sst_close:{:?}", finished_writer.id()),
                     &self.handle,
                     |_| {},
                     async move {
-                        let id = finished_writer.id();
                         let (sst, _) = finished_writer.close().await?;
-                        finish_observer(id, finished_observer).await;
+                        finish_observer(&sst, finished_observer).await;
                         Ok(sst)
                     },
                 )));
@@ -963,9 +1011,8 @@ impl TokioCompactionExecutorInner {
             self.collect_close(pending, &mut output_ssts).await?;
         }
         if !current_writer.is_drained() {
-            let id = current_writer.id();
             let (sst, _) = current_writer.close().await?;
-            finish_observer(id, current_observer).await;
+            finish_observer(&sst, current_observer).await;
 
             self.worker_stats
                 .bytes_compacted
@@ -3279,40 +3326,71 @@ mod tests {
     #[derive(Default)]
     struct ObservedOutput {
         finished: Mutex<BTreeMap<Ulid, Vec<Bytes>>>,
+        /// The number of observers that the supplier created.
+        created: atomic::AtomicUsize,
+        /// The number of `finish` calls with a handle that does not match the observed rows.
+        bad_handles: atomic::AtomicUsize,
     }
 
-    /// Observer for tests. It fails on the row with key `fail_on`, if set.
+    /// Observer for tests. It fails on the row with key `fail_on`, and panics on the row with
+    /// key `panic_on`, if set.
     struct RecordingObserver {
         sst_id: Ulid,
         keys: Vec<Bytes>,
         fail_on: Option<Bytes>,
+        panic_on: Option<Bytes>,
+        panic_finish: bool,
         output: Arc<ObservedOutput>,
     }
 
     #[async_trait::async_trait]
     impl CompactionOutputObserver for RecordingObserver {
+        #[allow(clippy::panic)]
         fn observe(&mut self, entry: &RowEntry) -> Result<(), CompactionOutputObserverError> {
             if self.fail_on.as_ref() == Some(&entry.key) {
                 return Err(CompactionOutputObserverError("observe failed".into()));
+            }
+            if self.panic_on.as_ref() == Some(&entry.key) {
+                panic!("observe panicked");
             }
             self.keys.push(entry.key.clone());
             Ok(())
         }
 
-        async fn finish(self: Box<Self>) -> Result<(), CompactionOutputObserverError> {
+        #[allow(clippy::panic)]
+        async fn finish(
+            self: Box<Self>,
+            sst: &SsTableHandle,
+        ) -> Result<(), CompactionOutputObserverError> {
+            if self.panic_finish {
+                panic!("finish panicked");
+            }
+            if sst.id.value() != self.sst_id
+                || sst.info.first_entry.as_ref() != self.keys.first()
+                || sst.info.last_entry.as_ref() != self.keys.last()
+            {
+                self.output
+                    .bad_handles
+                    .fetch_add(1, atomic::Ordering::SeqCst);
+            }
             self.output.finished.lock().insert(self.sst_id, self.keys);
             Ok(())
         }
     }
 
+    #[derive(Default)]
     struct RecordingObserverSupplier {
         fail_create: bool,
+        panic_create: bool,
         fail_on: Option<Bytes>,
+        panic_on: Option<Bytes>,
+        panic_finish: bool,
         output: Arc<ObservedOutput>,
     }
 
     #[async_trait::async_trait]
     impl CompactionOutputObserverSupplier for RecordingObserverSupplier {
+        #[allow(clippy::panic)]
         async fn create_observer(
             &self,
             context: &CompactionOutputContext,
@@ -3321,10 +3399,16 @@ mod tests {
             if self.fail_create {
                 return Err(CompactionOutputObserverError("create failed".into()));
             }
+            if self.panic_create {
+                panic!("create panicked");
+            }
+            self.output.created.fetch_add(1, atomic::Ordering::SeqCst);
             Ok(Some(Box::new(RecordingObserver {
                 sst_id: context.sst_id,
                 keys: Vec::new(),
                 fail_on: self.fail_on.clone(),
+                panic_on: self.panic_on.clone(),
+                panic_finish: self.panic_finish,
                 output: self.output.clone(),
             })))
         }
@@ -3386,14 +3470,15 @@ mod tests {
     async fn test_output_observer_sees_each_output_sst() {
         let output = Arc::new(ObservedOutput::default());
         let supplier = RecordingObserverSupplier {
-            fail_create: false,
-            fail_on: None,
             output: output.clone(),
+            ..Default::default()
         };
 
         let outputs = compact_with_observer("testdb_output_observer", supplier, 500).await;
 
         assert!(outputs.len() > 1, "expected many output SSTs");
+        assert_eq!(output.created.load(atomic::Ordering::SeqCst), outputs.len());
+        assert_eq!(output.bad_handles.load(atomic::Ordering::SeqCst), 0);
         let finished = output.finished.lock();
         assert_eq!(finished.len(), outputs.len());
         for (sst_id, keys) in &outputs {
@@ -3405,9 +3490,9 @@ mod tests {
     async fn test_output_observer_failure_does_not_fail_compaction() {
         let output = Arc::new(ObservedOutput::default());
         let supplier = RecordingObserverSupplier {
-            fail_create: false,
             fail_on: Some(Bytes::from_static(b"key00100")),
             output: output.clone(),
+            ..Default::default()
         };
 
         let outputs = compact_with_observer("testdb_output_observer_fail", supplier, 500).await;
@@ -3429,8 +3514,8 @@ mod tests {
         let output = Arc::new(ObservedOutput::default());
         let supplier = RecordingObserverSupplier {
             fail_create: true,
-            fail_on: None,
             output: output.clone(),
+            ..Default::default()
         };
 
         let outputs = compact_with_observer("testdb_output_observer_create", supplier, 500).await;
@@ -3438,6 +3523,74 @@ mod tests {
         let rows: usize = outputs.iter().map(|(_, keys)| keys.len()).sum();
         assert_eq!(rows, 500);
         assert!(output.finished.lock().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_output_observer_panic_in_observe_does_not_fail_compaction() {
+        let output = Arc::new(ObservedOutput::default());
+        let supplier = RecordingObserverSupplier {
+            panic_on: Some(Bytes::from_static(b"key00100")),
+            output: output.clone(),
+            ..Default::default()
+        };
+
+        let outputs = compact_with_observer("testdb_output_observer_panic", supplier, 500).await;
+
+        // The compaction keeps all rows. Only the SST with the panic row has no observer
+        // output.
+        let rows: usize = outputs.iter().map(|(_, keys)| keys.len()).sum();
+        assert_eq!(rows, 500);
+        let finished = output.finished.lock();
+        assert_eq!(finished.len(), outputs.len() - 1);
+        for (sst_id, keys) in &outputs {
+            let has_panic_row = keys.iter().any(|k| k.as_ref() == b"key00100");
+            assert_eq!(finished.get(sst_id), (!has_panic_row).then_some(keys));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_output_observer_panic_in_create_or_finish_does_not_fail_compaction() {
+        for (path, panic_create) in [
+            ("testdb_output_observer_panic_create", true),
+            ("testdb_output_observer_panic_finish", false),
+        ] {
+            let output = Arc::new(ObservedOutput::default());
+            let supplier = RecordingObserverSupplier {
+                panic_create,
+                panic_finish: !panic_create,
+                output: output.clone(),
+                ..Default::default()
+            };
+
+            let outputs = compact_with_observer(path, supplier, 500).await;
+
+            let rows: usize = outputs.iter().map(|(_, keys)| keys.len()).sum();
+            assert_eq!(rows, 500);
+            assert!(output.finished.lock().is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_output_observer_not_created_without_rows() {
+        let output = Arc::new(ObservedOutput::default());
+        let ctx = TestContextBuilder::new("testdb_output_observer_no_rows")
+            .with_output_observer_supplier(Arc::new(RecordingObserverSupplier {
+                output: output.clone(),
+                ..Default::default()
+            }))
+            .build()
+            .await;
+        // Compaction to the last run drops tombstones, so the output has no rows.
+        let rows = [
+            RowEntry::new_tombstone(b"key1", 1),
+            RowEntry::new_tombstone(b"key2", 2),
+        ];
+        let l0 = write_sst(&ctx.table_store, &rows, usize::MAX).await;
+
+        let result = ctx.run_compaction(l0, true, Some(10)).await.unwrap();
+
+        assert!(result.sst_views().is_empty());
+        assert_eq!(output.created.load(atomic::Ordering::SeqCst), 0);
     }
 
     #[cfg(feature = "compaction_filters")]
