@@ -254,7 +254,7 @@ impl<T: TrackedRowEntryIterator> TrackedRowEntryIterator for ResumingIterator<T>
 
 /// Calls `finish` on the observer of an uploaded output SST. An error, a panic or a timeout
 /// only logs a warning, because observers are best effort. On timeout, the drop of the
-/// `finish` future cancels it and drops the observer.
+/// `finish` future cancels it and drops the observer. The panic handler also covers this drop.
 async fn finish_observer(
     sst: &SsTableHandle,
     observer: Option<Box<dyn CompactionOutputObserver>>,
@@ -264,24 +264,25 @@ async fn finish_observer(
     let Some(observer) = observer else {
         return;
     };
-    let finish = AssertUnwindSafe(observer.finish(sst)).catch_unwind();
-    let result = match timeout {
-        Some(timeout) => tokio::select! {
-            biased;
-            result = finish => result,
-            _ = clock.sleep(timeout) => {
-                warn!(
-                    "compaction output observer timed out in finish [sst_id={:?}, timeout={:?}]",
-                    sst.id, timeout
-                );
-                return;
-            }
-        },
-        None => finish.await,
+    // `None` if `finish` timed out.
+    let finish = async move {
+        let finish = observer.finish(sst);
+        match timeout {
+            Some(timeout) => tokio::select! {
+                biased;
+                result = finish => Some(result),
+                _ = clock.sleep(timeout) => None,
+            },
+            None => Some(finish.await),
+        }
     };
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => warn!(
+    match AssertUnwindSafe(finish).catch_unwind().await {
+        Ok(Some(Ok(()))) => {}
+        Ok(None) => warn!(
+            "compaction output observer timed out in finish [sst_id={:?}, timeout={:?}]",
+            sst.id, timeout
+        ),
+        Ok(Some(Err(e))) => warn!(
             "compaction output observer failed to finish [sst_id={:?}, error={}]",
             sst.id, e
         ),
@@ -588,6 +589,22 @@ impl TokioCompactionExecutorInner {
         let sst_id = self.rand.rng().gen_ulid(self.clock.as_ref());
         self.table_store
             .table_writer(SsTableId::from(sst_id), Some(args.segment.clone()))
+    }
+
+    /// Returns the `finish` timeout of the output observer supplier. Returns `None` if no
+    /// supplier is configured, or if `finish_timeout` panics. Then no SST gets an observer.
+    fn output_observer_finish_timeout(&self) -> Option<Option<Duration>> {
+        let supplier = self.output_observer_supplier.as_ref()?;
+        match std::panic::catch_unwind(AssertUnwindSafe(|| supplier.finish_timeout())) {
+            Ok(timeout) => Some(timeout),
+            Err(panic) => {
+                warn!(
+                    "compaction output observer supplier panicked in finish_timeout [panic={}]",
+                    panic_string(&panic)
+                );
+                None
+            }
+        }
     }
 
     /// Creates the output observer for an SST, if a supplier is configured. The merge loop
@@ -940,10 +957,8 @@ impl TokioCompactionExecutorInner {
         let mut all_iter = self.load_iterators(&args).await?;
         let mut output_ssts = args.output_ssts.clone();
         let mut current_writer = self.new_output_sst(&args);
-        let finish_timeout = self
-            .output_observer_supplier
-            .as_ref()
-            .and_then(|supplier| supplier.finish_timeout());
+        // `None` if this subcompaction observes no SSTs.
+        let finish_timeout = self.output_observer_finish_timeout();
         // The observer of `current_writer`. The loop creates it on the first row of the SST.
         let mut current_observer: Option<Box<dyn CompactionOutputObserver>> = None;
         let mut observer_created = false;
@@ -990,7 +1005,7 @@ impl TokioCompactionExecutorInner {
                 progress(total_bytes, &output_ssts);
             }
 
-            if !observer_created {
+            if !observer_created && finish_timeout.is_some() {
                 current_observer = self
                     .create_output_observer(&args, current_writer.id())
                     .await;
@@ -1019,7 +1034,8 @@ impl TokioCompactionExecutorInner {
                     |_| {},
                     async move {
                         let (sst, _) = finished_writer.close().await?;
-                        finish_observer(&sst, finished_observer, clock, finish_timeout).await;
+                        finish_observer(&sst, finished_observer, clock, finish_timeout.flatten())
+                            .await;
                         Ok(sst)
                     },
                 )));
@@ -1039,7 +1055,13 @@ impl TokioCompactionExecutorInner {
         }
         if !current_writer.is_drained() {
             let (sst, _) = current_writer.close().await?;
-            finish_observer(&sst, current_observer, self.clock.clone(), finish_timeout).await;
+            finish_observer(
+                &sst,
+                current_observer,
+                self.clock.clone(),
+                finish_timeout.flatten(),
+            )
+            .await;
 
             self.worker_stats
                 .bytes_compacted
@@ -3393,7 +3415,8 @@ mod tests {
     }
 
     /// Observer for tests. It fails on the row with key `fail_on`, and panics on the row with
-    /// key `panic_on`, if set. If `hang_finish` is set, `finish` never returns.
+    /// key `panic_on`, if set. If `hang_finish` is set, `finish` never returns. If
+    /// `panic_drop` is set, the drop panics.
     struct RecordingObserver {
         sst_id: Ulid,
         keys: Vec<Bytes>,
@@ -3401,12 +3424,17 @@ mod tests {
         panic_on: Option<Bytes>,
         panic_finish: bool,
         hang_finish: bool,
+        panic_drop: bool,
         output: Arc<ObservedOutput>,
     }
 
     impl Drop for RecordingObserver {
+        #[allow(clippy::panic)]
         fn drop(&mut self) {
             self.output.dropped.fetch_add(1, atomic::Ordering::SeqCst);
+            if self.panic_drop {
+                panic!("drop panicked");
+            }
         }
     }
 
@@ -3460,7 +3488,9 @@ mod tests {
         panic_on: Option<Bytes>,
         panic_finish: bool,
         hang_finish: bool,
+        panic_drop: bool,
         finish_timeout: Option<Duration>,
+        panic_finish_timeout: bool,
         output: Arc<ObservedOutput>,
     }
 
@@ -3486,11 +3516,16 @@ mod tests {
                 panic_on: self.panic_on.clone(),
                 panic_finish: self.panic_finish,
                 hang_finish: self.hang_finish,
+                panic_drop: self.panic_drop,
                 output: self.output.clone(),
             })))
         }
 
+        #[allow(clippy::panic)]
         fn finish_timeout(&self) -> Option<Duration> {
+            if self.panic_finish_timeout {
+                panic!("finish_timeout panicked");
+            }
             self.finish_timeout
         }
     }
@@ -3717,15 +3752,18 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_output_observer_finish_timeout_does_not_fail_compaction() {
+    /// Runs a compaction whose observers never return from `finish`, with a finish timeout on
+    /// a mock clock. The clock passes the timeout after each `finish` starts. Checks that the
+    /// compaction keeps all rows without observer output, and drops each observer.
+    async fn check_finish_timeout(path: &str, panic_drop: bool) {
         // given: observers whose finish never returns, and a finish timeout on a mock clock.
         let output = Arc::new(ObservedOutput::default());
         let clock = Arc::new(MockSystemClock::new());
         let timeout = Duration::from_secs(1);
-        let ctx = TestContextBuilder::new("testdb_output_observer_finish_timeout")
+        let ctx = TestContextBuilder::new(path)
             .with_output_observer_supplier(Arc::new(RecordingObserverSupplier {
                 hang_finish: true,
+                panic_drop,
                 finish_timeout: Some(timeout),
                 output: output.clone(),
                 ..Default::default()
@@ -3765,6 +3803,40 @@ mod tests {
             outputs.len()
         );
         assert_eq!(output.dropped.load(atomic::Ordering::SeqCst), outputs.len());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_output_observer_finish_timeout_does_not_fail_compaction() {
+        check_finish_timeout("testdb_output_observer_finish_timeout", false).await;
+    }
+
+    /// A panic in the drop of an observer after a `finish` timeout does not fail the
+    /// compaction.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_output_observer_drop_panic_after_finish_timeout_does_not_fail_compaction() {
+        check_finish_timeout("testdb_output_observer_finish_timeout_drop_panic", true).await;
+    }
+
+    /// A panic in `finish_timeout` does not fail the compaction. The compactor creates no
+    /// observers, and does not wait without a limit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_output_observer_panic_in_finish_timeout_does_not_fail_compaction() {
+        let output = Arc::new(ObservedOutput::default());
+        let supplier = RecordingObserverSupplier {
+            panic_finish_timeout: true,
+            hang_finish: true,
+            output: output.clone(),
+            ..Default::default()
+        };
+
+        let outputs =
+            compact_with_observer("testdb_output_observer_panic_finish_timeout", supplier, 500)
+                .await;
+
+        let rows: usize = outputs.iter().map(|(_, keys)| keys.len()).sum();
+        assert_eq!(rows, 500);
+        assert_eq!(output.created.load(atomic::Ordering::SeqCst), 0);
+        assert!(output.finished.lock().is_empty());
     }
 
     /// A resumed compaction creates observers only for the SSTs that it writes. It does not
@@ -3833,7 +3905,12 @@ mod tests {
             output.created.load(atomic::Ordering::SeqCst) - first_created,
             written.len()
         );
-        // then: the first attempt observed each reused SST, with its rows.
+        // then: the output holds each SST of the snapshot. The first attempt observed each of
+        // them, with its rows.
+        assert_eq!(
+            outputs.iter().filter(|(id, _)| reused.contains(id)).count(),
+            reused.len()
+        );
         for (id, keys) in outputs.iter().filter(|(id, _)| reused.contains(id)) {
             assert_eq!(first_finished.get(id), Some(keys));
         }
