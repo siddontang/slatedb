@@ -252,72 +252,99 @@ impl<T: TrackedRowEntryIterator> TrackedRowEntryIterator for ResumingIterator<T>
     }
 }
 
-/// Calls `finish` on the observer of an uploaded output SST. An error, a panic or a timeout
-/// only logs a warning, because observers are best effort. On timeout, the drop of the
-/// `finish` future cancels it and drops the observer. The panic handler also covers this drop.
-async fn finish_observer(
-    sst: &SsTableHandle,
-    observer: Option<Box<dyn CompactionOutputObserver>>,
-    clock: Arc<dyn SystemClock>,
-    timeout: Option<Duration>,
-) {
-    let Some(observer) = observer else {
-        return;
-    };
-    // `None` if `finish` timed out.
-    let finish = async move {
-        let finish = observer.finish(sst);
-        match timeout {
-            Some(timeout) => tokio::select! {
-                biased;
-                result = finish => Some(result),
-                _ = clock.sleep(timeout) => None,
-            },
-            None => Some(finish.await),
-        }
-    };
-    match AssertUnwindSafe(finish).catch_unwind().await {
-        Ok(Some(Ok(()))) => {}
-        Ok(None) => warn!(
-            "compaction output observer timed out in finish [sst_id={:?}, timeout={:?}]",
-            sst.id, timeout
-        ),
-        Ok(Some(Err(e))) => warn!(
-            "compaction output observer failed to finish [sst_id={:?}, error={}]",
-            sst.id, e
-        ),
-        Err(panic) => warn!(
-            "compaction output observer panicked in finish [sst_id={:?}, panic={}]",
-            sst.id,
+/// Drops an output observer. A panic in the drop only logs a warning, because observers are
+/// best effort.
+fn drop_observer(sst_id: SsTableId, observer: Box<dyn CompactionOutputObserver>) {
+    if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(move || drop(observer))) {
+        warn!(
+            "compaction output observer panicked in drop [sst_id={:?}, panic={}]",
+            sst_id,
             panic_string(&panic)
-        ),
+        );
     }
 }
 
-/// Passes one row to the observer of an output SST. Returns the observer, or `None` if it
-/// failed or panicked. A failed observer only logs a warning, because observers are best
-/// effort.
-fn observe_row(
+/// The observer slot of one output SST. `observer` is `None` if the SST has no observer, or
+/// if the observer failed. The drop of the slot calls [`drop_observer`]. Thus a panic in the
+/// drop of an abandoned observer does not fail the compaction. This includes an observer
+/// error, a failed upload, a failed compaction and an abort.
+struct OutputObserver {
     sst_id: SsTableId,
-    mut observer: Box<dyn CompactionOutputObserver>,
-    entry: &crate::types::RowEntry,
-) -> Option<Box<dyn CompactionOutputObserver>> {
-    match std::panic::catch_unwind(AssertUnwindSafe(|| observer.observe(entry))) {
-        Ok(Ok(())) => Some(observer),
-        Ok(Err(e)) => {
-            warn!(
+    observer: Option<Box<dyn CompactionOutputObserver>>,
+}
+
+impl OutputObserver {
+    /// Passes one row to the observer. An error or a panic only logs a warning and drops the
+    /// observer, because observers are best effort.
+    fn observe(&mut self, entry: &crate::types::RowEntry) {
+        let Some(observer) = self.observer.as_mut() else {
+            return;
+        };
+        match std::panic::catch_unwind(AssertUnwindSafe(|| observer.observe(entry))) {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => warn!(
                 "compaction output observer failed [sst_id={:?}, error={}]",
-                sst_id, e
-            );
-            None
-        }
-        Err(panic) => {
-            warn!(
+                self.sst_id, e
+            ),
+            Err(panic) => warn!(
                 "compaction output observer panicked in observe [sst_id={:?}, panic={}]",
-                sst_id,
+                self.sst_id,
                 panic_string(&panic)
-            );
-            None
+            ),
+        }
+        if let Some(observer) = self.observer.take() {
+            drop_observer(self.sst_id, observer);
+        }
+    }
+
+    /// Calls `finish` on the observer of the uploaded SST. An error, a panic or a timeout
+    /// only logs a warning, because observers are best effort. On timeout, the drop of the
+    /// `finish` future cancels it and drops the observer. The panic handler also covers this
+    /// drop.
+    async fn finish(
+        mut self,
+        sst: &SsTableHandle,
+        clock: Arc<dyn SystemClock>,
+        timeout: Option<Duration>,
+    ) {
+        let Some(observer) = self.observer.take() else {
+            return;
+        };
+        // `None` if `finish` timed out.
+        let finish = async move {
+            let finish = observer.finish(sst);
+            match timeout {
+                Some(timeout) => tokio::select! {
+                    biased;
+                    result = finish => Some(result),
+                    _ = clock.sleep(timeout) => None,
+                },
+                None => Some(finish.await),
+            }
+        };
+        match AssertUnwindSafe(finish).catch_unwind().await {
+            Ok(Some(Ok(()))) => {}
+            Ok(None) => warn!(
+                "compaction output observer timed out in finish [sst_id={:?}, timeout={:?}]",
+                sst.id, timeout
+            ),
+            Ok(Some(Err(e))) => warn!(
+                "compaction output observer failed to finish [sst_id={:?}, error={}]",
+                sst.id, e
+            ),
+            Err(panic) => warn!(
+                "compaction output observer panicked in finish [sst_id={:?}, panic={}]",
+                sst.id,
+                panic_string(&panic)
+            ),
+        }
+    }
+}
+
+impl Drop for OutputObserver {
+    fn drop(&mut self) {
+        if let Some(observer) = self.observer.take() {
+            drop_observer(self.sst_id, observer);
         }
     }
 }
@@ -960,8 +987,7 @@ impl TokioCompactionExecutorInner {
         // `None` if this subcompaction observes no SSTs.
         let finish_timeout = self.output_observer_finish_timeout();
         // The observer of `current_writer`. The loop creates it on the first row of the SST.
-        let mut current_observer: Option<Box<dyn CompactionOutputObserver>> = None;
-        let mut observer_created = false;
+        let mut current_observer: Option<OutputObserver> = None;
         let mut bytes_written = 0usize;
         // Estimate bytes processed within this range before the resume point,
         // if any. For an unbounded range this is the estimate of everything
@@ -1005,14 +1031,15 @@ impl TokioCompactionExecutorInner {
                 progress(total_bytes, &output_ssts);
             }
 
-            if !observer_created && finish_timeout.is_some() {
-                current_observer = self
-                    .create_output_observer(&args, current_writer.id())
-                    .await;
-                observer_created = true;
+            if current_observer.is_none() && finish_timeout.is_some() {
+                let sst_id = current_writer.id();
+                current_observer = Some(OutputObserver {
+                    sst_id,
+                    observer: self.create_output_observer(&args, sst_id).await,
+                });
             }
-            if let Some(observer) = current_observer.take() {
-                current_observer = observe_row(current_writer.id(), observer, &kv);
+            if let Some(observer) = current_observer.as_mut() {
+                observer.observe(&kv);
             }
             if let Some(block_size) = current_writer.add(kv).await? {
                 bytes_written += block_size;
@@ -1026,7 +1053,6 @@ impl TokioCompactionExecutorInner {
                 }
                 let finished_writer = mem::replace(&mut current_writer, self.new_output_sst(&args));
                 let finished_observer = current_observer.take();
-                observer_created = false;
                 let clock = self.clock.clone();
                 pending_close = Some(AbortOnDropHandle::new(spawn_bg_task(
                     format!("compactor_sst_close:{:?}", finished_writer.id()),
@@ -1034,8 +1060,9 @@ impl TokioCompactionExecutorInner {
                     |_| {},
                     async move {
                         let (sst, _) = finished_writer.close().await?;
-                        finish_observer(&sst, finished_observer, clock, finish_timeout.flatten())
-                            .await;
+                        if let Some(observer) = finished_observer {
+                            observer.finish(&sst, clock, finish_timeout.flatten()).await;
+                        }
                         Ok(sst)
                     },
                 )));
@@ -1055,13 +1082,11 @@ impl TokioCompactionExecutorInner {
         }
         if !current_writer.is_drained() {
             let (sst, _) = current_writer.close().await?;
-            finish_observer(
-                &sst,
-                current_observer,
-                self.clock.clone(),
-                finish_timeout.flatten(),
-            )
-            .await;
+            if let Some(observer) = current_observer {
+                observer
+                    .finish(&sst, self.clock.clone(), finish_timeout.flatten())
+                    .await;
+            }
 
             self.worker_stats
                 .bytes_compacted
@@ -3925,10 +3950,49 @@ mod tests {
     /// the compaction fails as before, and the compactor drops each open observer.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_output_observer_not_finished_for_failed_upload() {
+        check_failed_upload("testdb_output_observer_failed_upload", false).await;
+    }
+
+    /// A panic in the drop of an observer after a failed upload does not change the
+    /// compaction error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_output_observer_drop_panic_after_failed_upload() {
+        check_failed_upload("testdb_output_observer_failed_upload_drop_panic", true).await;
+    }
+
+    /// A panic in the drop of an observer after an `observe` error does not fail the
+    /// compaction.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_output_observer_drop_panic_after_observe_failure() {
+        let output = Arc::new(ObservedOutput::default());
+        let supplier = RecordingObserverSupplier {
+            fail_on: Some(Bytes::from_static(b"key00100")),
+            panic_drop: true,
+            output: output.clone(),
+            ..Default::default()
+        };
+
+        let outputs =
+            compact_with_observer("testdb_output_observer_fail_drop_panic", supplier, 500).await;
+
+        let rows: usize = outputs.iter().map(|(_, keys)| keys.len()).sum();
+        assert_eq!(rows, 500);
+        assert_eq!(output.finished.lock().len(), outputs.len() - 1);
+        assert_eq!(
+            output.dropped.load(atomic::Ordering::SeqCst),
+            output.created.load(atomic::Ordering::SeqCst)
+        );
+    }
+
+    /// Runs a compaction in which the upload of the second output SST fails. Checks that
+    /// only the first SST gets `finish`, that the compaction returns the upload error, and
+    /// that the compactor drops each observer. If `panic_drop` is set, each drop panics.
+    async fn check_failed_upload(path: &str, panic_drop: bool) {
         let output = Arc::new(ObservedOutput::default());
         let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
-        let ctx = TestContextBuilder::new("testdb_output_observer_failed_upload")
+        let ctx = TestContextBuilder::new(path)
             .with_output_observer_supplier(Arc::new(RecordingObserverSupplier {
+                panic_drop,
                 output: output.clone(),
                 ..Default::default()
             }))
