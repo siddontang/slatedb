@@ -4,6 +4,7 @@ use std::ops::{Bound, RangeBounds};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{self, AtomicBool};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::future::{join, join_all};
@@ -251,13 +252,34 @@ impl<T: TrackedRowEntryIterator> TrackedRowEntryIterator for ResumingIterator<T>
     }
 }
 
-/// Calls `finish` on the observer of an uploaded output SST. An error or a panic only logs a
-/// warning, because observers are best effort.
-async fn finish_observer(sst: &SsTableHandle, observer: Option<Box<dyn CompactionOutputObserver>>) {
+/// Calls `finish` on the observer of an uploaded output SST. An error, a panic or a timeout
+/// only logs a warning, because observers are best effort. On timeout, the drop of the
+/// `finish` future cancels it and drops the observer.
+async fn finish_observer(
+    sst: &SsTableHandle,
+    observer: Option<Box<dyn CompactionOutputObserver>>,
+    clock: Arc<dyn SystemClock>,
+    timeout: Option<Duration>,
+) {
     let Some(observer) = observer else {
         return;
     };
-    match AssertUnwindSafe(observer.finish(sst)).catch_unwind().await {
+    let finish = AssertUnwindSafe(observer.finish(sst)).catch_unwind();
+    let result = match timeout {
+        Some(timeout) => tokio::select! {
+            biased;
+            result = finish => result,
+            _ = clock.sleep(timeout) => {
+                warn!(
+                    "compaction output observer timed out in finish [sst_id={:?}, timeout={:?}]",
+                    sst.id, timeout
+                );
+                return;
+            }
+        },
+        None => finish.await,
+    };
+    match result {
         Ok(Ok(())) => {}
         Ok(Err(e)) => warn!(
             "compaction output observer failed to finish [sst_id={:?}, error={}]",
@@ -918,6 +940,10 @@ impl TokioCompactionExecutorInner {
         let mut all_iter = self.load_iterators(&args).await?;
         let mut output_ssts = args.output_ssts.clone();
         let mut current_writer = self.new_output_sst(&args);
+        let finish_timeout = self
+            .output_observer_supplier
+            .as_ref()
+            .and_then(|supplier| supplier.finish_timeout());
         // The observer of `current_writer`. The loop creates it on the first row of the SST.
         let mut current_observer: Option<Box<dyn CompactionOutputObserver>> = None;
         let mut observer_created = false;
@@ -986,13 +1012,14 @@ impl TokioCompactionExecutorInner {
                 let finished_writer = mem::replace(&mut current_writer, self.new_output_sst(&args));
                 let finished_observer = current_observer.take();
                 observer_created = false;
+                let clock = self.clock.clone();
                 pending_close = Some(AbortOnDropHandle::new(spawn_bg_task(
                     format!("compactor_sst_close:{:?}", finished_writer.id()),
                     &self.handle,
                     |_| {},
                     async move {
                         let (sst, _) = finished_writer.close().await?;
-                        finish_observer(&sst, finished_observer).await;
+                        finish_observer(&sst, finished_observer, clock, finish_timeout).await;
                         Ok(sst)
                     },
                 )));
@@ -1012,7 +1039,7 @@ impl TokioCompactionExecutorInner {
         }
         if !current_writer.is_drained() {
             let (sst, _) = current_writer.close().await?;
-            finish_observer(&sst, current_observer).await;
+            finish_observer(&sst, current_observer, self.clock.clone(), finish_timeout).await;
 
             self.worker_stats
                 .bytes_compacted
@@ -1174,7 +1201,7 @@ mod tests {
     use proptest::test_runner::Config;
     use proptest::{prop_assume, prop_oneof, proptest};
     use rstest::rstest;
-    use slatedb_common::clock::DefaultSystemClock;
+    use slatedb_common::clock::{DefaultSystemClock, MockSystemClock};
     use std::cmp::Ordering;
     use std::collections::HashSet;
     use std::time::Duration;
@@ -3027,6 +3054,8 @@ mod tests {
         compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
         output_observer_supplier: Option<Arc<dyn CompactionOutputObserverSupplier>>,
         max_sst_size: Option<usize>,
+        clock: Option<Arc<dyn SystemClock>>,
+        object_store: Option<Arc<dyn ObjectStore>>,
     }
 
     impl TestContextBuilder {
@@ -3038,7 +3067,20 @@ mod tests {
                 compaction_filter_supplier: None,
                 output_observer_supplier: None,
                 max_sst_size: None,
+                clock: None,
+                object_store: None,
             }
+        }
+
+        fn with_clock(mut self, clock: Arc<dyn SystemClock>) -> Self {
+            self.clock = Some(clock);
+            self
+        }
+
+        /// Uses a table store on `object_store` instead of the store of a new DB.
+        fn with_object_store(mut self, object_store: Arc<dyn ObjectStore>) -> Self {
+            self.object_store = Some(object_store);
+            self
         }
 
         fn with_output_observer_supplier(
@@ -3076,14 +3118,28 @@ mod tests {
             }
             let options = Arc::new(options);
             let (tx, rx) = async_channel::unbounded();
-            let os = Arc::new(InMemory::new());
-            let clock = Arc::new(DefaultSystemClock::new());
-            let db = Db::builder(self.path.clone(), os.clone())
-                .with_system_clock(clock.clone())
-                .build()
-                .await
-                .unwrap();
-            let table_store = db.inner.table_store.clone();
+            let clock = self
+                .clock
+                .unwrap_or_else(|| Arc::new(DefaultSystemClock::new()));
+            let table_store = match self.object_store {
+                Some(object_store) => Arc::new(TableStore::new(
+                    object_store,
+                    SsTableFormat::default(),
+                    Path::from(self.path.as_str()),
+                    None,
+                    TableStoreKind::Compactor,
+                    BlockCachePolicy::default(),
+                )),
+                None => {
+                    let os = Arc::new(InMemory::new());
+                    let db = Db::builder(self.path.clone(), os.clone())
+                        .with_system_clock(clock.clone())
+                        .build()
+                        .await
+                        .unwrap();
+                    db.inner.table_store.clone()
+                }
+            };
 
             let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
                 handle,
@@ -3330,17 +3386,28 @@ mod tests {
         created: atomic::AtomicUsize,
         /// The number of `finish` calls with a handle that does not match the observed rows.
         bad_handles: atomic::AtomicUsize,
+        /// The number of `finish` calls that started.
+        finish_started: atomic::AtomicUsize,
+        /// The number of observers that the compactor dropped.
+        dropped: atomic::AtomicUsize,
     }
 
     /// Observer for tests. It fails on the row with key `fail_on`, and panics on the row with
-    /// key `panic_on`, if set.
+    /// key `panic_on`, if set. If `hang_finish` is set, `finish` never returns.
     struct RecordingObserver {
         sst_id: Ulid,
         keys: Vec<Bytes>,
         fail_on: Option<Bytes>,
         panic_on: Option<Bytes>,
         panic_finish: bool,
+        hang_finish: bool,
         output: Arc<ObservedOutput>,
+    }
+
+    impl Drop for RecordingObserver {
+        fn drop(&mut self) {
+            self.output.dropped.fetch_add(1, atomic::Ordering::SeqCst);
+        }
     }
 
     #[async_trait::async_trait]
@@ -3362,8 +3429,14 @@ mod tests {
             self: Box<Self>,
             sst: &SsTableHandle,
         ) -> Result<(), CompactionOutputObserverError> {
+            self.output
+                .finish_started
+                .fetch_add(1, atomic::Ordering::SeqCst);
             if self.panic_finish {
                 panic!("finish panicked");
+            }
+            if self.hang_finish {
+                std::future::pending::<()>().await;
             }
             if sst.id.value() != self.sst_id
                 || sst.info.first_entry.as_ref() != self.keys.first()
@@ -3373,7 +3446,8 @@ mod tests {
                     .bad_handles
                     .fetch_add(1, atomic::Ordering::SeqCst);
             }
-            self.output.finished.lock().insert(self.sst_id, self.keys);
+            let keys = self.keys.clone();
+            self.output.finished.lock().insert(self.sst_id, keys);
             Ok(())
         }
     }
@@ -3385,6 +3459,8 @@ mod tests {
         fail_on: Option<Bytes>,
         panic_on: Option<Bytes>,
         panic_finish: bool,
+        hang_finish: bool,
+        finish_timeout: Option<Duration>,
         output: Arc<ObservedOutput>,
     }
 
@@ -3409,9 +3485,59 @@ mod tests {
                 fail_on: self.fail_on.clone(),
                 panic_on: self.panic_on.clone(),
                 panic_finish: self.panic_finish,
+                hang_finish: self.hang_finish,
                 output: self.output.clone(),
             })))
         }
+
+        fn finish_timeout(&self) -> Option<Duration> {
+            self.finish_timeout
+        }
+    }
+
+    /// Writes one L0 SST with `n` rows.
+    async fn write_observer_input(table_store: &Arc<TableStore>, n: usize) -> SsTableHandle {
+        let mut sst_builder = table_store.table_builder();
+        for i in 0..n {
+            let key = format!("key{:05}", i);
+            sst_builder
+                .add(RowEntry::new_value(
+                    key.as_bytes(),
+                    &[b'v'; 100],
+                    i as u64 + 1,
+                ))
+                .await
+                .unwrap();
+        }
+        let encoded_sst = sst_builder.build().await.unwrap();
+        let id = SsTableId::from(Ulid::new());
+        table_store
+            .write_sst(&id, &encoded_sst, Some(Bytes::new()))
+            .await
+            .unwrap()
+    }
+
+    /// Returns the keys of each SST of `run`, in sorted run order.
+    async fn read_output_keys(
+        table_store: &Arc<TableStore>,
+        run: &SortedRun,
+    ) -> Vec<(Ulid, Vec<Bytes>)> {
+        let mut outputs = Vec::new();
+        for view in run.sst_views() {
+            let mut iter = SstIterator::new(
+                SstView::Borrowed(view, BytesRange::from(..)),
+                table_store.clone(),
+                SstIteratorOptions::default(),
+            )
+            .unwrap();
+            iter.init().await.unwrap();
+            let mut keys = Vec::new();
+            while let Some(entry) = iter.next().await.unwrap() {
+                keys.push(entry.key);
+            }
+            outputs.push((view.sst.id.value(), keys));
+        }
+        outputs
     }
 
     /// Writes one L0 SST with `n` rows and runs a compaction that splits it into many output
@@ -3427,43 +3553,11 @@ mod tests {
             .build()
             .await;
         let table_store = ctx.table_store.clone();
-        let mut sst_builder = table_store.table_builder();
-        for i in 0..n {
-            let key = format!("key{:05}", i);
-            sst_builder
-                .add(RowEntry::new_value(
-                    key.as_bytes(),
-                    &[b'v'; 100],
-                    i as u64 + 1,
-                ))
-                .await
-                .unwrap();
-        }
-        let encoded_sst = sst_builder.build().await.unwrap();
-        let id = SsTableId::from(Ulid::new());
-        let l0 = table_store
-            .write_sst(&id, &encoded_sst, Some(Bytes::new()))
-            .await
-            .unwrap();
+        let l0 = write_observer_input(&table_store, n).await;
 
         let result = ctx.run_compaction(vec![l0], true, None).await.unwrap();
 
-        let mut outputs = Vec::new();
-        for view in result.sst_views() {
-            let mut iter = SstIterator::new(
-                SstView::Borrowed(view, BytesRange::from(..)),
-                table_store.clone(),
-                SstIteratorOptions::default(),
-            )
-            .unwrap();
-            iter.init().await.unwrap();
-            let mut keys = Vec::new();
-            while let Some(entry) = iter.next().await.unwrap() {
-                keys.push(entry.key);
-            }
-            outputs.push((view.sst.id.value(), keys));
-        }
-        outputs
+        read_output_keys(&table_store, &result).await
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3591,6 +3685,223 @@ mod tests {
 
         assert!(result.sst_views().is_empty());
         assert_eq!(output.created.load(atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_output_observer_finish_within_timeout() {
+        // given: a finish timeout on a mock clock that does not advance.
+        let output = Arc::new(ObservedOutput::default());
+        let ctx = TestContextBuilder::new("testdb_output_observer_finish_in_time")
+            .with_output_observer_supplier(Arc::new(RecordingObserverSupplier {
+                finish_timeout: Some(Duration::from_secs(1)),
+                output: output.clone(),
+                ..Default::default()
+            }))
+            .with_clock(Arc::new(MockSystemClock::new()))
+            .with_max_sst_size(1024)
+            .build()
+            .await;
+        let table_store = ctx.table_store.clone();
+        let l0 = write_observer_input(&table_store, 500).await;
+
+        // when: the compaction runs.
+        let result = ctx.run_compaction(vec![l0], true, None).await.unwrap();
+
+        // then: each finish completes before the timeout, so each SST has its observer output.
+        let outputs = read_output_keys(&table_store, &result).await;
+        assert!(outputs.len() > 1, "expected many output SSTs");
+        assert_eq!(output.bad_handles.load(atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            *output.finished.lock(),
+            outputs.into_iter().collect::<BTreeMap<_, _>>()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_output_observer_finish_timeout_does_not_fail_compaction() {
+        // given: observers whose finish never returns, and a finish timeout on a mock clock.
+        let output = Arc::new(ObservedOutput::default());
+        let clock = Arc::new(MockSystemClock::new());
+        let timeout = Duration::from_secs(1);
+        let ctx = TestContextBuilder::new("testdb_output_observer_finish_timeout")
+            .with_output_observer_supplier(Arc::new(RecordingObserverSupplier {
+                hang_finish: true,
+                finish_timeout: Some(timeout),
+                output: output.clone(),
+                ..Default::default()
+            }))
+            .with_clock(clock.clone())
+            .with_max_sst_size(1024)
+            .build()
+            .await;
+        let table_store = ctx.table_store.clone();
+        let l0 = write_observer_input(&table_store, 500).await;
+
+        // when: the clock passes the timeout after each finish starts. The compactor calls
+        // finish for one SST at a time.
+        let advancer = {
+            let (clock, output) = (clock.clone(), output.clone());
+            tokio::spawn(async move {
+                for started in 1.. {
+                    while output.finish_started.load(atomic::Ordering::SeqCst) < started {
+                        tokio::task::yield_now().await;
+                    }
+                    clock.advance(timeout).await;
+                }
+            })
+        };
+        let result = ctx.run_compaction(vec![l0], true, None).await.unwrap();
+        advancer.abort();
+
+        // then: the compaction keeps all rows, without observer output. The compactor dropped
+        // each observer.
+        let outputs = read_output_keys(&table_store, &result).await;
+        assert!(outputs.len() > 1, "expected many output SSTs");
+        let rows: usize = outputs.iter().map(|(_, keys)| keys.len()).sum();
+        assert_eq!(rows, 500);
+        assert!(output.finished.lock().is_empty());
+        assert_eq!(
+            output.finish_started.load(atomic::Ordering::SeqCst),
+            outputs.len()
+        );
+        assert_eq!(output.dropped.load(atomic::Ordering::SeqCst), outputs.len());
+    }
+
+    /// A resumed compaction creates observers only for the SSTs that it writes. It does not
+    /// call `finish` for the SSTs that it reuses from the interrupted attempt. That attempt
+    /// already called `finish` for them. It also called `finish` for SSTs that the resumed run
+    /// does not reuse. These side copies are orphans.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_output_observer_on_resumed_compaction() {
+        let output = Arc::new(ObservedOutput::default());
+        let ctx = TestContextBuilder::new("testdb_output_observer_resume")
+            .with_output_observer_supplier(Arc::new(RecordingObserverSupplier {
+                output: output.clone(),
+                ..Default::default()
+            }))
+            .with_max_sst_size(1024)
+            .build()
+            .await;
+        let l0 = write_observer_input(&ctx.table_store, 500).await;
+        let l0_views = vec![SsTableView::identity(l0)];
+
+        // given: a first attempt, and a progress snapshot from the middle of it.
+        ctx.executor
+            .inner
+            .plan_and_execute_compaction_job(job_with_subcompactions(
+                l0_views.clone(),
+                vec![],
+                vec![Subcompaction::new(BytesRange::unbounded())],
+            ))
+            .await
+            .unwrap();
+        let first_finished = mem::take(&mut *output.finished.lock());
+        let first_created = output.created.load(atomic::Ordering::SeqCst);
+        let snapshots: Vec<_> = collect_snapshots(&ctx.rx)
+            .into_iter()
+            .filter(|s| !s[0].completed() && !s[0].output_ssts().is_empty())
+            .collect();
+        assert!(!snapshots.is_empty(), "expected a mid-flight snapshot");
+        let snapshot = snapshots[snapshots.len() / 2].clone();
+        let reused: HashSet<Ulid> = snapshot[0]
+            .output_ssts()
+            .iter()
+            .map(|sst| sst.id.value())
+            .collect();
+
+        // when: the compaction resumes from the snapshot.
+        let run = ctx
+            .executor
+            .inner
+            .plan_and_execute_compaction_job(job_with_subcompactions(l0_views, vec![], snapshot))
+            .await
+            .unwrap();
+        let outputs = read_output_keys(&ctx.table_store, &run).await;
+
+        // then: the resumed run observes exactly the SSTs that it writes, with their rows.
+        let written: BTreeMap<Ulid, Vec<Bytes>> = outputs
+            .iter()
+            .filter(|(id, _)| !reused.contains(id))
+            .cloned()
+            .collect();
+        assert!(
+            !written.is_empty(),
+            "expected the resumed run to write SSTs"
+        );
+        assert_eq!(*output.finished.lock(), written);
+        assert_eq!(
+            output.created.load(atomic::Ordering::SeqCst) - first_created,
+            written.len()
+        );
+        // then: the first attempt observed each reused SST, with its rows.
+        for (id, keys) in outputs.iter().filter(|(id, _)| reused.contains(id)) {
+            assert_eq!(first_finished.get(id), Some(keys));
+        }
+        // then: the first attempt also finished SSTs that are not in the output.
+        assert!(first_finished
+            .keys()
+            .any(|id| !outputs.iter().any(|(output_id, _)| output_id == id)));
+        assert_eq!(output.bad_handles.load(atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The compactor calls `finish` only after a successful SST upload. If an upload fails,
+    /// the compaction fails as before, and the compactor drops each open observer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_output_observer_not_finished_for_failed_upload() {
+        let output = Arc::new(ObservedOutput::default());
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let ctx = TestContextBuilder::new("testdb_output_observer_failed_upload")
+            .with_output_observer_supplier(Arc::new(RecordingObserverSupplier {
+                output: output.clone(),
+                ..Default::default()
+            }))
+            .with_object_store(gated.clone())
+            .with_max_sst_size(1024)
+            .build()
+            .await;
+        let l0 = write_observer_input(&ctx.table_store, 500).await;
+
+        // given: the upload of the first output SST succeeds, and the second upload fails.
+        let setup_puts = gated.put_opts_gate.arrivals();
+        gated.put_opts_gate.close();
+        gated.put_opts_gate.admit(1);
+        let fail_second_put = {
+            let gated = gated.clone();
+            tokio::spawn(async move {
+                gated.put_opts_gate.wait_for_arrivals(setup_puts + 2).await;
+                gated
+                    .put_opts_gate
+                    .set_error(|| object_store::Error::Generic {
+                        store: "test",
+                        source: "injected upload failure".into(),
+                    });
+                gated.put_opts_gate.release();
+            })
+        };
+
+        // when: the compaction runs.
+        let result = ctx.run_compaction(vec![l0], true, None).await;
+        fail_second_put.await.unwrap();
+
+        // then: the compaction fails with the upload error.
+        let err = result.expect_err("expected the upload error");
+        assert!(
+            format!("{err:?}").contains("injected upload failure"),
+            "unexpected error: {err:?}"
+        );
+        // then: only the first SST has observer output, and it starts at the first row.
+        let finished = output.finished.lock();
+        assert_eq!(finished.len(), 1);
+        let keys = finished.values().next().unwrap();
+        let expected: Vec<Bytes> = (0..keys.len())
+            .map(|i| Bytes::from(format!("key{:05}", i)))
+            .collect();
+        assert_eq!(*keys, expected);
+        assert_eq!(output.bad_handles.load(atomic::Ordering::SeqCst), 0);
+        // then: the compactor dropped each observer, including those without `finish`.
+        let created = output.created.load(atomic::Ordering::SeqCst);
+        assert!(created >= 2, "expected an observer for the failed SST");
+        assert_eq!(output.dropped.load(atomic::Ordering::SeqCst), created);
     }
 
     #[cfg(feature = "compaction_filters")]

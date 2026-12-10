@@ -11,9 +11,9 @@
 //! The compactor creates the observer when it writes the first row of the SST. Thus an SST
 //! without rows gets no observer.
 //!
-//! Observers are best effort. An observer error or panic does not fail the compaction. The
-//! compactor logs it, drops the observer, and continues. Thus a reader must not expect a side
-//! copy for each SST. It must make the missing copies from the SST itself.
+//! Observers are best effort. An observer error, panic or timeout does not fail the
+//! compaction. The compactor logs it, drops the observer, and continues. Thus a reader must not
+//! expect a side copy for each SST. It must make the missing copies from the SST itself.
 //!
 //! The compactor calls `finish` before it commits the manifest. If the compaction fails
 //! later, the side copy belongs to an SST that never enters the manifest. The owner of the
@@ -28,6 +28,7 @@
 use crate::db_state::SsTableHandle;
 use crate::types::RowEntry;
 use async_trait::async_trait;
+use std::time::Duration;
 use thiserror::Error;
 use ulid::Ulid;
 
@@ -62,7 +63,8 @@ pub trait CompactionOutputObserver: Send {
     /// handle of the uploaded SST. It holds the first and last key and the SST size.
     ///
     /// The compactor waits for this call before it starts the next SST upload. A slow
-    /// `finish` slows the compaction.
+    /// `finish` slows the compaction. Use
+    /// [`CompactionOutputObserverSupplier::finish_timeout`] to limit the wait.
     async fn finish(
         self: Box<Self>,
         sst: &SsTableHandle,
@@ -78,4 +80,18 @@ pub trait CompactionOutputObserverSupplier: Send + Sync {
         &self,
         context: &CompactionOutputContext,
     ) -> Result<Option<Box<dyn CompactionOutputObserver>>, CompactionOutputObserverError>;
+
+    /// The maximum time that the compactor waits for
+    /// [`CompactionOutputObserver::finish`]. `None`, the default, waits until `finish`
+    /// returns. The compactor measures the time on its [`SystemClock`].
+    ///
+    /// On timeout, the compactor logs a warning and drops the `finish` future, like an
+    /// error. The drop cancels `finish` at its current `.await` and drops the observer. Work
+    /// that `finish` started in other tasks continues. The compactor cannot stop a `finish`
+    /// that blocks the thread. It checks the timeout only when `finish` yields at an `.await`.
+    ///
+    /// [`SystemClock`]: slatedb_common::clock::SystemClock
+    fn finish_timeout(&self) -> Option<Duration> {
+        None
+    }
 }
